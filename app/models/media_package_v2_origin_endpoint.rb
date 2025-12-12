@@ -11,6 +11,7 @@ class MediaPackageV2OriginEndpoint < ApplicationRecord
 
   belongs_to :streaming
   belongs_to :channel, class_name: 'MediaPackageV2Channel', foreign_key: :media_package_v2_channel_id
+  has_many :media_package_v2_harvest_jobs, dependent: :destroy
 
   def create_aws_resource
     unless exists_aws_resource?
@@ -27,7 +28,7 @@ class MediaPackageV2OriginEndpoint < ApplicationRecord
             include_iframe_only_streams: false,
             ts_include_dvb_subtitles: false
           },
-          startover_window_seconds: 60,
+          startover_window_seconds: 604_800, # 1週間（ハーベストジョブ用に延長）
           low_latency_hls_manifests: [
             {
               manifest_name: 'll-hls-index',
@@ -100,21 +101,26 @@ class MediaPackageV2OriginEndpoint < ApplicationRecord
     etag = resp.etag
     distr = resp.distribution
 
+    # オリジンの削除
     return unless distr.distribution_config.origins.items.any? { |origin| origin.id == origin_endpoint_name }
+
     new_origins = distr.distribution_config.origins.items.reject { |origin| origin.id == origin_endpoint_name }
-    distr.distribution_config.origins.quantity -= 1
+    distr.distribution_config.origins.quantity = new_origins.size
     distr.distribution_config.origins.items = new_origins
 
-    return unless distr.distribution_config.cache_behaviors.items.any? { |behavior| behavior.target_origin_id == origin_endpoint_name }
-    new_cache_behaviors = distr.distribution_config.cache_behaviors.items.reject { |behavior| behavior.target_origin_id == origin_endpoint_name }
-    distr.distribution_config.cache_behaviors.quantity -= 1
-    distr.distribution_config.cache_behaviors.items = new_cache_behaviors
-
+    # キャッシュビヘイビアの削除（複数対応）
+    if distr.distribution_config.cache_behaviors.items.any? { |behavior| behavior.target_origin_id == origin_endpoint_name }
+      new_cache_behaviors = distr.distribution_config.cache_behaviors.items.reject do |behavior|
+        behavior.target_origin_id == origin_endpoint_name
+      end
+      distr.distribution_config.cache_behaviors.quantity = new_cache_behaviors.size
+      distr.distribution_config.cache_behaviors.items = new_cache_behaviors
+    end
 
     cloudfront_client.update_distribution({
                                             id: distribution_id,
-                                             if_match: etag,
-                                             distribution_config: distr.distribution_config
+                                            if_match: etag,
+                                            distribution_config: distr.distribution_config
                                           })
   end
 
@@ -123,7 +129,33 @@ class MediaPackageV2OriginEndpoint < ApplicationRecord
     etag = resp.etag
     distr = resp.distribution
 
-    new_origin = {
+    # オリジンの追加
+    new_origin = build_origin
+    all_origins = distr.distribution_config.origins.items + [new_origin]
+    distr.distribution_config.origins.quantity = all_origins.size
+    distr.distribution_config.origins.items = all_origins
+
+    # キャッシュビヘイビアの追加（マニフェスト用 + セグメント用）
+    # 注意: より具体的なパターン（*.m3u8）を先に配置
+    new_behaviors = [
+      build_cache_behavior_for_manifest,
+      build_cache_behavior_for_segment
+    ]
+    all_behaviors = distr.distribution_config.cache_behaviors.items + new_behaviors
+    distr.distribution_config.cache_behaviors.quantity = all_behaviors.size
+    distr.distribution_config.cache_behaviors.items = all_behaviors
+
+    cloudfront_client.update_distribution({
+                                            id: distribution_id,
+                                            if_match: etag,
+                                            distribution_config: distr.distribution_config
+                                          })
+  end
+
+  private
+
+  def build_origin
+    {
       id: origin_endpoint_name,
       domain_name: URI.parse(aws_resource.low_latency_hls_manifests[0].url).host,
       origin_path: '',
@@ -142,9 +174,25 @@ class MediaPackageV2OriginEndpoint < ApplicationRecord
         origin_keepalive_timeout: 5
       }
     }
+  end
 
-    new_cache_behavior = {
+  def build_cache_behavior_for_manifest
+    build_cache_behavior(
+      path_pattern: "/out/v1/#{origin_endpoint_name}/*.m3u8",
+      cache_policy_id: cache_policy('manifest').id
+    )
+  end
+
+  def build_cache_behavior_for_segment
+    build_cache_behavior(
       path_pattern: "/out/v1/#{origin_endpoint_name}/*",
+      cache_policy_id: cache_policy('segment').id
+    )
+  end
+
+  def build_cache_behavior(path_pattern:, cache_policy_id:)
+    {
+      path_pattern:,
       target_origin_id: origin_endpoint_name.to_s,
       trusted_signers: {
         enabled: false,
@@ -172,25 +220,11 @@ class MediaPackageV2OriginEndpoint < ApplicationRecord
         quantity: 0
       },
       field_level_encryption_id: '',
-      cache_policy_id: cache_policy.id
+      cache_policy_id:
     }
-
-    new_origins = distr.distribution_config.origins.items << new_origin
-    distr.distribution_config.origins.quantity += 1
-    distr.distribution_config.origins.items = new_origins
-
-    new_cache_behaviors = distr.distribution_config.cache_behaviors.items << new_cache_behavior
-    distr.distribution_config.cache_behaviors.quantity += 1
-    distr.distribution_config.cache_behaviors.items = new_cache_behaviors
-
-    cloudfront_client.update_distribution({
-                                            id: distribution_id,
-                                             if_match: etag,
-                                             distribution_config: distr.distribution_config
-                                          })
   end
 
-  def cache_policy
+  def cache_policy(type)
     marker = nil
     cache_policies = []
     loop do
@@ -200,15 +234,21 @@ class MediaPackageV2OriginEndpoint < ApplicationRecord
       marker = resp.cache_policy_list.next_marker
     end
 
-    cache_policies.find { |policy| policy.cache_policy.cache_policy_config.name == cache_policy_name }.cache_policy
+    policy = cache_policies.find { |p| p.cache_policy.cache_policy_config.name == cache_policy_name(type) }
+    raise "Cache policy not found: #{cache_policy_name(type)}" unless policy
+
+    policy.cache_policy
   end
 
-  def cache_policy_name
+  def cache_policy_name(type)
+    # type: 'manifest' または 'segment'
+    # manifest用: 短いTTL（1秒程度）- 先祖返り防止
+    # segment用: 長いTTL（86400秒程度）- キャッシュ効率化
     case env_name
     when 'production'
-      'MediaPackageV2_prd'
+      "MediaPackageV2_#{type}_prd"
     else
-      'MediaPackageV2_stg'
+      "MediaPackageV2_#{type}_stg"
     end
   end
 end

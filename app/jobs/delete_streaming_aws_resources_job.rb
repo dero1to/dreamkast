@@ -35,14 +35,16 @@ class DeleteStreamingAwsResourcesJob < ApplicationJob
   end
 
   def delete_media_package_resources
-    logger.info('Deleting MediaPackage resources...')
+    # V1リソースは新規作成しないが、既存リソースの削除は維持
+    # 移行完了後にこのメソッドは削除可能
+    logger.info('Deleting MediaPackage V1 resources (legacy)...')
 
     @streaming.media_package_origin_endpoint&.destroy!
     @streaming.media_package_parameter&.destroy!
     @streaming.media_package_channel&.media_package_harvest_jobs&.each(&:destroy)
     @streaming.media_package_channel&.destroy!
 
-    logger.info('Deleted MediaPackage resources...')
+    logger.info('Deleted MediaPackage V1 resources...')
   end
 
   def delete_media_live_resources
