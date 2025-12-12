@@ -131,6 +131,8 @@ class MediaLiveChannel < ApplicationRecord
       }
     }
 
+    # V1出力（レガシー: 既存リソースがある場合のみ使用）
+    # 新規作成ではV1リソースは作成されないため、このブロックは実行されない
     if streaming.media_package_channel
       output_group_media_package = OutputGroupMediaPackage.new(resource_name, streaming.media_package_channel.ingest_endpoint_url, streaming.media_package_channel.ingest_endpoint_username,
                                                                streaming.media_package_channel.ingest_endpoint_password)
@@ -140,6 +142,7 @@ class MediaLiveChannel < ApplicationRecord
       params[:encoder_settings][:video_descriptions].concat(output_group_media_package.video_descriptions)
     end
 
+    # V2出力（メイン: 低遅延配信 + ハーベストジョブ用）
     if streaming.media_package_v2_channel
       output_group_media_package_v2 = OutputGroupMediaPackageV2.new(streaming.media_package_v2_channel.ingest_endpoint_url)
       params[:destinations] << output_group_media_package_v2.destination

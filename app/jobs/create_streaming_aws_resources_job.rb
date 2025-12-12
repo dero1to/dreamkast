@@ -11,7 +11,7 @@ class CreateStreamingAwsResourcesJob < ApplicationJob
 
   def perform(*args)
     # Rails.logger.level = Logger::DEBUG
-    logger.info('Perform CreateMediaPackageV2Job')
+    logger.info('Perform CreateStreamingAwsResourcesJob')
     @streaming = args[0]
     @conference = @streaming.conference
     @track = @streaming.track
@@ -19,7 +19,7 @@ class CreateStreamingAwsResourcesJob < ApplicationJob
     @streaming.update!(error_cause: '', status: 'creating')
 
     create_media_package_v2_resources
-    create_media_package_resources
+    # V1リソースは作成しない（V2に統一）
     create_media_live_resources
 
     @streaming.update!(status: 'created')
@@ -31,8 +31,7 @@ class CreateStreamingAwsResourcesJob < ApplicationJob
   end
 
   def create_media_package_v2_resources
-    logger.info('Perform CreateMediaPackageV2Job')
-
+    logger.info('Perform CreateMediaPackageV2Resources')
 
     channel_group = MediaPackageV2ChannelGroup.find_or_create_by(streaming_id: @streaming.id, name: channel_group_name)
     logger.info("channel group: #{channel_group}")
@@ -50,26 +49,8 @@ class CreateStreamingAwsResourcesJob < ApplicationJob
     logger.info('add origin and behavior to CloudFront distribution.')
   end
 
-  def create_media_package_resources
-    logger.info('Perform CreateMediaPackageJob')
-
-    channel = MediaPackageChannel.find_or_create_by(streaming_id: @streaming.id)
-    logger.info("channel: #{channel}")
-    channel.create_aws_resource
-
-    parameter = MediaPackageParameter.find_or_create_by(streaming_id: @streaming.id, media_package_channel_id: channel.id)
-    logger.info("parameter: #{parameter}")
-    parameter.create_aws_resources
-
-    endpoint = MediaPackageOriginEndpoint.find_or_create_by(streaming_id: @streaming.id, media_package_channel_id: channel.id)
-    logger.info("endpoint: #{endpoint}")
-    endpoint.create_aws_resource
-  end
-
   def create_media_live_resources
-    logger.info('Perform CreateMediaLiveJob')
-
-    MediaPackageParameter.find_by(streaming_id: @streaming.id)
+    logger.info('Perform CreateMediaLiveResources')
 
     input_security_group = MediaLiveInputSecurityGroup.find_or_create_by(streaming_id: @streaming.id)
     logger.info("input_security_group: #{input_security_group}")

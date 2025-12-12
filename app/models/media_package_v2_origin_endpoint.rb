@@ -11,6 +11,7 @@ class MediaPackageV2OriginEndpoint < ApplicationRecord
 
   belongs_to :streaming
   belongs_to :channel, class_name: 'MediaPackageV2Channel', foreign_key: :media_package_v2_channel_id
+  has_many :media_package_v2_harvest_jobs, dependent: :destroy
 
   def create_aws_resource
     unless exists_aws_resource?
@@ -27,7 +28,7 @@ class MediaPackageV2OriginEndpoint < ApplicationRecord
             include_iframe_only_streams: false,
             ts_include_dvb_subtitles: false
           },
-          startover_window_seconds: 60,
+          startover_window_seconds: 604_800, # 1週間（ハーベストジョブ用に延長）
           low_latency_hls_manifests: [
             {
               manifest_name: 'll-hls-index',
